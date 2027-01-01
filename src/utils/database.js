@@ -10,6 +10,7 @@
 //     the UI (same-tab listeners + cross-tab storage events still work).
 
 import seed from './seed.json';
+import { prepareProductImage } from './productImage';
 
 const INITIAL_PRODUCTS = seed.products;
 const INITIAL_TOPPINGS = seed.toppings;
@@ -18,12 +19,47 @@ const DEFAULT_SETTINGS = seed.settings;
 
 const POLL_INTERVAL = 4000;
 const ADMIN_KEY_HEADER = 'X-Admin-Key';
+const memoryCache = new Map();
+
+// Preserve products that an older version may have saved only on this device.
+// Capture them before the first successful cloud refresh replaces localStorage.
+let localProductBackup = [];
+try {
+  localProductBackup = JSON.parse(localStorage.getItem('zohar_products') || '[]').filter((p) =>
+    typeof p.id === 'string' && p.id.startsWith('prod-') &&
+    typeof p.image === 'string' && !p.image.startsWith('/api/product-image?')
+  );
+} catch { /* no old catalog */ }
+
+const backupReady = new Promise((resolve) => {
+  if (typeof indexedDB === 'undefined') return resolve(localProductBackup);
+  try {
+    const open = indexedDB.open('zohar-product-backup', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('catalog');
+    open.onerror = () => resolve(localProductBackup);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('catalog', 'readwrite');
+      const store = tx.objectStore('catalog');
+      const get = store.get('products');
+      let merged = localProductBackup;
+      get.onsuccess = () => {
+        const old = Array.isArray(get.result) ? get.result : [];
+        merged = [...new Map([...old, ...localProductBackup].map((p) => [p.id, p])).values()];
+        store.put(merged, 'products');
+      };
+      tx.oncomplete = () => { db.close(); resolve(merged); };
+      tx.onerror = () => { db.close(); resolve(localProductBackup); };
+    };
+  } catch { resolve(localProductBackup); }
+});
 
 // ---------------------------------------------------------------------------
 // Cache helpers (localStorage = fast cache only, never the source of truth)
 // ---------------------------------------------------------------------------
 
 function readCache(key, fallback) {
+  if (memoryCache.has(key)) return memoryCache.get(key);
   try {
     const raw = localStorage.getItem(`zohar_${key}`);
     return raw ? JSON.parse(raw) : fallback;
@@ -33,6 +69,9 @@ function readCache(key, fallback) {
 }
 
 function writeCache(key, data) {
+  // A catalog with embedded photos can exceed the browser's storage quota.
+  // Keep the successful cloud response available to this tab either way.
+  memoryCache.set(key, data);
   try {
     localStorage.setItem(`zohar_${key}`, JSON.stringify(data));
   } catch {
@@ -90,19 +129,26 @@ async function apiSend(method, path, body, { admin = false } = {}) {
 // Change stamps + subscription (UI live refresh)
 // ---------------------------------------------------------------------------
 
-const stamps = { products: 0, toppings: 0, reviews: 0, orders: 0, settings: 0 };
+const stamps = { products: null, toppings: null, reviews: null, orders: null, settings: null };
 const listeners = new Set();
 let syncStarted = false;
+let syncPending = null;
+let syncStatus = 'connecting';
 
-function notify() {
+function notifyListeners() {
   listeners.forEach((fn) => {
     try { fn(); } catch { /* listener error must not break others */ }
   });
+}
+
+function notify() {
+  notifyListeners();
   // cross-tab: other tabs (and the storage event listener) re-read the cache
   try { localStorage.setItem('zohar_db_sync_time', Date.now().toString()); } catch { /* ignore */ }
 }
 
 export const database = {
+  getSyncStatus: () => syncStatus,
   // Register a callback fired whenever cloud data changed (this tab's writes,
   // another tab, or another device). Returns an unsubscribe function.
   subscribe(fn) {
@@ -115,38 +161,53 @@ export const database = {
     if (syncStarted) return;
     syncStarted = true;
 
-    const poll = () => database.syncNow().catch(() => { /* offline: cache still works */ });
+    const poll = () => database.syncNow().catch(() => {
+      if (syncStatus !== 'offline') {
+        syncStatus = 'offline';
+        notify();
+      }
+    });
     setInterval(poll, POLL_INTERVAL);
     // Refresh promptly when the user returns to the tab or comes back online
     document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
     window.addEventListener('online', poll);
     // Cross-tab: another tab wrote to the cache — refresh the UI
     window.addEventListener('storage', (e) => {
-      if (e.key && e.key.startsWith('zohar_')) notify();
+      if (!e.key || !e.key.startsWith('zohar_')) return;
+      if (e.key !== 'zohar_db_sync_time') {
+        const table = e.key.slice('zohar_'.length);
+        try { memoryCache.set(table, JSON.parse(e.newValue)); }
+        catch { memoryCache.delete(table); }
+      }
+      notifyListeners();
     });
     poll();
   },
 
   // One sync pass: compare cloud stamps with local ones, refetch what changed.
   async syncNow() {
-    const remote = await apiGet('/api/changes');
-    const jobs = [];
-
-    for (const table of ['products', 'toppings', 'reviews', 'orders']) {
-      if ((remote[table] || 0) !== stamps[table]) {
-        stamps[table] = remote[table] || 0;
-        jobs.push(database[`refresh_${table}`]());
+    if (syncPending) return syncPending;
+    syncPending = (async () => {
+      const remote = await apiGet('/api/changes');
+      const tables = ['products', 'toppings', 'reviews', 'orders', 'settings'];
+      const stampFor = (table) => table === 'settings'
+        ? remote.settings || 0
+        : `${remote[table] || 0}:${remote[`${table}Revision`] || ''}`;
+      const results = await Promise.allSettled(tables.filter((table) =>
+        stampFor(table) !== stamps[table]
+      ).map(async (table) => {
+        await database[`refresh_${table}`]();
+        stamps[table] = stampFor(table); // only mark a successful fetch
+      }));
+      if (results.some((result) => result.status === 'fulfilled')) notify();
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
+      if (syncStatus !== 'online') {
+        syncStatus = 'online';
+        notify();
       }
-    }
-    if ((remote.settings || 0) !== stamps.settings) {
-      stamps.settings = remote.settings || 0;
-      jobs.push(database.refresh_settings());
-    }
-
-    if (jobs.length > 0) {
-      await Promise.all(jobs);
-      notify();
-    }
+    })().finally(() => { syncPending = null; });
+    return syncPending;
   },
 
   // Mark a table as locally up-to-date after our own successful write, so the
@@ -161,6 +222,34 @@ export const database = {
 
   getProducts: () => readCache('products', INITIAL_PRODUCTS),
 
+  async getRecoveryProducts() {
+    const [backup, cloud] = await Promise.all([backupReady, apiGet('/api/products')]);
+    const liveIds = new Set(cloud.map((p) => p.id));
+    return backup.filter((p) => !liveIds.has(p.id));
+  },
+
+  async restoreLocalProducts(ids) {
+    const wanted = new Set(ids);
+    const candidates = await database.getRecoveryProducts();
+    let restored = 0;
+    for (const candidate of candidates) {
+      if (!wanted.has(candidate.id)) continue;
+      const product = { ...candidate };
+      if (product.image.startsWith('data:image/') && product.image.length > 700_000) {
+        const image = await (await fetch(product.image)).blob();
+        product.image = await prepareProductImage(image);
+      }
+      await apiSend('POST', '/api/products', { product }, { admin: true });
+      restored += 1;
+    }
+    if (restored > 0) {
+      stamps.products = null;
+      await database.refresh_products();
+      notify();
+    }
+    return restored;
+  },
+
   async refresh_products() {
     writeCache('products', await apiGet('/api/products'));
   },
@@ -170,33 +259,33 @@ export const database = {
     const p = products.find((x) => x.id === id);
     if (!p) return;
     const updated = { ...p, inStock: !p.inStock };
+    await apiSend('PUT', `/api/products?id=${encodeURIComponent(id)}`, { product: { inStock: updated.inStock } }, { admin: true });
     writeCache('products', products.map((x) => (x.id === id ? updated : x)));
     notify();
-    await apiSend('PUT', `/api/products?id=${encodeURIComponent(id)}`, { product: updated }, { admin: true });
     database._touch('products');
   },
 
   async updateProduct(updatedProduct) {
     const products = database.getProducts();
+    await apiSend('PUT', `/api/products?id=${encodeURIComponent(updatedProduct.id)}`, { product: updatedProduct }, { admin: true });
     writeCache('products', products.map((x) => (x.id === updatedProduct.id ? { ...x, ...updatedProduct } : x)));
     notify();
-    await apiSend('PUT', `/api/products?id=${encodeURIComponent(updatedProduct.id)}`, { product: updatedProduct }, { admin: true });
     database._touch('products');
   },
 
   async addProduct(productData) {
     const newProduct = { inStock: true, ...productData, id: 'prod-' + Date.now() };
+    await apiSend('POST', '/api/products', { product: newProduct }, { admin: true });
     writeCache('products', [...database.getProducts(), newProduct]);
     notify();
-    await apiSend('POST', '/api/products', { product: newProduct }, { admin: true });
     database._touch('products');
     return newProduct;
   },
 
   async deleteProduct(id) {
+    await apiSend('DELETE', `/api/products?id=${encodeURIComponent(id)}`, null, { admin: true });
     writeCache('products', database.getProducts().filter((p) => p.id !== id));
     notify();
-    await apiSend('DELETE', `/api/products?id=${encodeURIComponent(id)}`, null, { admin: true });
     database._touch('products');
   },
 
@@ -215,9 +304,9 @@ export const database = {
     const t = toppings.find((x) => x.id === id);
     if (!t) return;
     const updated = { ...t, inStock: !t.inStock };
+    await apiSend('PUT', `/api/toppings?id=${encodeURIComponent(id)}`, { topping: { inStock: updated.inStock } }, { admin: true });
     writeCache('toppings', toppings.map((x) => (x.id === id ? updated : x)));
     notify();
-    await apiSend('PUT', `/api/toppings?id=${encodeURIComponent(id)}`, { topping: updated }, { admin: true });
     database._touch('toppings');
   },
 
@@ -228,25 +317,25 @@ export const database = {
       price: Number(toppingData.price) || 500,
       name: toppingData.name
     };
+    await apiSend('POST', '/api/toppings', { topping: newTopping }, { admin: true });
     writeCache('toppings', [...database.getToppings(), newTopping]);
     notify();
-    await apiSend('POST', '/api/toppings', { topping: newTopping }, { admin: true });
     database._touch('toppings');
     return newTopping;
   },
 
   async updateTopping(updatedTopping) {
     const toppings = database.getToppings();
+    await apiSend('PUT', `/api/toppings?id=${encodeURIComponent(updatedTopping.id)}`, { topping: updatedTopping }, { admin: true });
     writeCache('toppings', toppings.map((t) => (t.id === updatedTopping.id ? { ...t, ...updatedTopping } : t)));
     notify();
-    await apiSend('PUT', `/api/toppings?id=${encodeURIComponent(updatedTopping.id)}`, { topping: updatedTopping }, { admin: true });
     database._touch('toppings');
   },
 
   async deleteTopping(id) {
+    await apiSend('DELETE', `/api/toppings?id=${encodeURIComponent(id)}`, null, { admin: true });
     writeCache('toppings', database.getToppings().filter((t) => t.id !== id));
     notify();
-    await apiSend('DELETE', `/api/toppings?id=${encodeURIComponent(id)}`, null, { admin: true });
     database._touch('toppings');
   },
 
@@ -267,9 +356,9 @@ export const database = {
       isApproved: true,
       ...reviewData
     };
+    await apiSend('POST', '/api/reviews', { review: newReview }, { admin: true });
     writeCache('reviews', [newReview, ...database.getReviews()]);
     notify();
-    await apiSend('POST', '/api/reviews', { review: newReview }, { admin: true });
     database._touch('reviews');
     return newReview;
   },
@@ -279,16 +368,16 @@ export const database = {
     const r = reviews.find((x) => x.id === id);
     if (!r) return;
     const updated = { ...r, isApproved: !r.isApproved };
+    await apiSend('PUT', `/api/reviews?id=${encodeURIComponent(id)}`, { review: { isApproved: updated.isApproved } }, { admin: true });
     writeCache('reviews', reviews.map((x) => (x.id === id ? updated : x)));
     notify();
-    await apiSend('PUT', `/api/reviews?id=${encodeURIComponent(id)}`, { review: updated }, { admin: true });
     database._touch('reviews');
   },
 
   async deleteReview(id) {
+    await apiSend('DELETE', `/api/reviews?id=${encodeURIComponent(id)}`, null, { admin: true });
     writeCache('reviews', database.getReviews().filter((r) => r.id !== id));
     notify();
-    await apiSend('DELETE', `/api/reviews?id=${encodeURIComponent(id)}`, null, { admin: true });
     database._touch('reviews');
   },
 
@@ -303,9 +392,9 @@ export const database = {
   },
 
   async saveSettings(newSettings) {
+    await apiSend('PUT', '/api/settings', { settings: newSettings }, { admin: true });
     writeCache('settings', { ...database.getSettings(), ...newSettings });
     notify();
-    await apiSend('PUT', '/api/settings', { settings: newSettings }, { admin: true });
     database._touch('settings');
   },
 
@@ -326,9 +415,9 @@ export const database = {
       createdAt: new Date().toISOString(),
       ...orderData
     };
+    await apiSend('POST', '/api/orders', { order: newOrder });
     writeCache('orders', pruneOrdersCache([newOrder, ...database.getOrders()]));
     notify();
-    await apiSend('POST', '/api/orders', { order: newOrder }); // customers order — not admin-gated
     database._touch('orders');
     return newOrder;
   },
@@ -348,9 +437,9 @@ export const database = {
     const target = orders.find((o) => o.id === orderId);
     if (!target) return;
     const updated = { ...target, status: newStatus };
+    await apiSend('PUT', `/api/orders?id=${encodeURIComponent(orderId)}`, { order: { status: newStatus } }, { admin: true });
     writeCache('orders', pruneOrdersCache(orders.map((o) => (o.id === orderId ? updated : o))));
     notify();
-    await apiSend('PUT', `/api/orders?id=${encodeURIComponent(orderId)}`, { order: updated }, { admin: true });
     database._touch('orders');
   },
 
@@ -390,9 +479,9 @@ export const database = {
   // ---------------------------------------------------------------------------
 
   async clearAllOrders() {
+    await apiSend('DELETE', '/api/orders?all=true', null, { admin: true });
     writeCache('orders', []);
     notify();
-    await apiSend('DELETE', '/api/orders?all=true', null, { admin: true });
     database._touch('orders');
   },
 
@@ -407,27 +496,6 @@ export const database = {
     notify();
   },
 
-  // One-time helper: push whatever local data a device already has into the
-  // cloud (used to migrate the admin phone's existing localStorage catalog).
-  async migrateLocalToCloud() {
-    const push = async (table, items, admin = true) => {
-      for (const item of items) {
-        await apiSend('POST', `/api/${table}`, { [table.slice(0, -1)]: item }, { admin });
-      }
-    };
-    await push('products', database.getProducts());
-    await push('toppings', database.getToppings());
-    await push('reviews', database.getReviews());
-    await apiSend('PUT', '/api/settings', { settings: database.getSettings() }, { admin: true });
-    for (const order of database.getOrders()) {
-      await apiSend('POST', '/api/orders', { order });
-    }
-    database._touch('products');
-    database._touch('toppings');
-    database._touch('reviews');
-    database._touch('orders');
-    database._touch('settings');
-  }
 };
 
 function formatTime(timeString) {

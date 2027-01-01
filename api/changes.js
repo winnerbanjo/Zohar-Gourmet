@@ -12,11 +12,15 @@ module.exports = async (req, res) => {
     const stamp = async (table) => {
       try {
         const col = table === 'orders' ? 'created_at' : 'updated_at';
-        // EXTRACT(EPOCH)*1000 avoids COALESCE(timestamp, integer) type errors
+        // The revision also changes when a non-newest row is deleted. Order
+        // status is included because status edits do not alter created_at.
+        const status = table === 'orders' ? " || ':' || COALESCE(data->>'status', '')" : '';
         const { rows } = await db.query(
-          `SELECT COALESCE(EXTRACT(EPOCH FROM MAX(${col})) * 1000, 0) AS t FROM ${table}`
+          `SELECT COALESCE(EXTRACT(EPOCH FROM MAX(${col})) * 1000, 0) AS t,
+           md5(COALESCE(string_agg(id || ':' || ${col}::text${status}, ',' ORDER BY id), '')) AS revision
+           FROM ${table}`
         );
-        return Number(rows[0].t) || 0;
+        return { time: Number(rows[0].t) || 0, revision: rows[0].revision };
       } catch (stampErr) {
         console.error(`changes: stamp query failed for ${table}:`, stampErr.message);
         throw stampErr;
@@ -37,7 +41,13 @@ module.exports = async (req, res) => {
     const { rows: settingsRows } = await db.query("SELECT data FROM settings WHERE id = 'store'");
     const settings = settingsRows.length > 0 && settingsRows[0].data ? settingsRows[0].data.version || 0 : 0;
 
-    return res.status(200).json({ products, toppings, reviews, orders, settings });
+    return res.status(200).json({
+      products: products.time, productsRevision: products.revision,
+      toppings: toppings.time, toppingsRevision: toppings.revision,
+      reviews: reviews.time, reviewsRevision: reviews.revision,
+      orders: orders.time, ordersRevision: orders.revision,
+      settings
+    });
   } catch (err) {
     console.error('changes api error', err);
     return res.status(500).json({ error: 'database error' });

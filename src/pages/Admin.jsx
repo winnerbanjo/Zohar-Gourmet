@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { database } from '../utils/database';
+import { prepareProductImage } from '../utils/productImage';
 import { 
   Lock, 
   ShoppingBag, 
@@ -29,6 +30,7 @@ export default function Admin({ onNavigateToStorefront }) {
   const [toppings, setToppings] = useState([]);
   const [reviews, setReviews] = useState([]);
   const [settings, setSettings] = useState({});
+  const [syncStatus, setSyncStatus] = useState(database.getSyncStatus());
   const [activeTab, setActiveTab] = useState('orders'); // 'orders', 'inventory', 'reviews', 'settings'
 
   // Topping edit/add states
@@ -69,6 +71,9 @@ export default function Admin({ onNavigateToStorefront }) {
   const [formCategory, setFormCategory] = useState('parfaits');
   const [formDescription, setFormDescription] = useState('');
   const [formImage, setFormImage] = useState('');
+  const [preparingImage, setPreparingImage] = useState(false);
+  const [recoveryProducts, setRecoveryProducts] = useState([]);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [formPrice, setFormPrice] = useState(0);
   const [formPriceRegular, setFormPriceRegular] = useState(0);
   const [formPriceGreek, setFormPriceGreek] = useState(0);
@@ -84,6 +89,7 @@ export default function Admin({ onNavigateToStorefront }) {
     setProducts(database.getProducts());
     setToppings(database.getToppings());
     setReviews(database.getReviews());
+    setSyncStatus(database.getSyncStatus());
     
     const currentSettings = database.getSettings();
     setSettings(currentSettings);
@@ -124,6 +130,11 @@ export default function Admin({ onNavigateToStorefront }) {
       window.removeEventListener('storage', handleUpdate);
     };
   }, [audioEnabled]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    database.getRecoveryProducts().then(setRecoveryProducts).catch(() => {});
+  }, [isAuthenticated]);
 
   // Audio double-chime synthesizer (Web Audio API)
   const playOrderChime = () => {
@@ -327,6 +338,22 @@ export default function Admin({ onNavigateToStorefront }) {
     }
   };
 
+  const handleRestoreProducts = async () => {
+    if (!window.confirm(`Publish these ${recoveryProducts.length} device-only products to the shared store?\n\n${recoveryProducts.map((p) => p.name).join(', ')}`)) return;
+    setRecoveryBusy(true);
+    try {
+      const count = await database.restoreLocalProducts(recoveryProducts.map((p) => p.id));
+      setRecoveryProducts(await database.getRecoveryProducts());
+      alert(`${count} products published to the shared store.`);
+    } catch (err) {
+      console.error('Product recovery failed', err);
+      alert('Could not publish every product. Your local backup is still available; check the connection and try again.');
+      database.getRecoveryProducts().then(setRecoveryProducts).catch(() => {});
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
   // Topping Handlers
   const handleOpenAddTopping = () => {
     setEditingTopping(null);
@@ -416,14 +443,18 @@ export default function Admin({ onNavigateToStorefront }) {
     }
   };
 
-  const handleImageUpload = (e) => {
+  const handleImageUpload = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setFormImage(reader.result);
-    };
-    reader.readAsDataURL(file);
+    setPreparingImage(true);
+    try {
+      setFormImage(await prepareProductImage(file));
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setPreparingImage(false);
+      e.target.value = '';
+    }
   };
 
   const enableAudioFeedback = () => {
@@ -572,13 +603,11 @@ export default function Admin({ onNavigateToStorefront }) {
             </p>
           </div>
           
-          {activeTab === 'orders' && (
-            <div style={{ display: 'flex', gap: '10px' }}>
-              <span className="badge badge-open" style={{ animation: 'none' }}>
-                <BellRing size={14} /> Cloud Sync Active
-              </span>
-            </div>
-          )}
+          <div style={{ display: 'flex', gap: '10px' }}>
+            <span className="badge badge-open" style={{ animation: 'none', ...(syncStatus === 'online' ? {} : { background: '#fee2e2', color: '#991b1b' }) }}>
+              <BellRing size={14} /> {syncStatus === 'online' ? 'Cloud Sync Active' : syncStatus === 'offline' ? 'Cloud Sync Offline' : 'Connecting to Cloud'}
+            </span>
+          </div>
         </div>
 
         {activeTab === 'orders' && (
@@ -755,6 +784,15 @@ export default function Admin({ onNavigateToStorefront }) {
         {/* Tab 2: Inventory & Stock Status Switcher */}
         {activeTab === 'inventory' && (
           <div>
+            {recoveryProducts.length > 0 && (
+              <div role="status" style={{ padding: '16px', marginBottom: '20px', background: '#fff7ed', borderRadius: '8px' }}>
+                <strong>{recoveryProducts.length} products saved only on this device</strong>
+                <p>{recoveryProducts.map((p) => p.name).join(', ')}</p>
+                <button className="btn btn-primary btn-sm" disabled={recoveryBusy} onClick={handleRestoreProducts}>
+                  {recoveryBusy ? 'Publishing...' : 'Publish these products to the shared store'}
+                </button>
+              </div>
+            )}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '32px' }}>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '2px solid var(--color-primary-light)', paddingBottom: '8px' }}>
@@ -1154,6 +1192,7 @@ export default function Admin({ onNavigateToStorefront }) {
                       >
                         <Upload size={12} /> Upload File 📸
                       </label>
+                      {preparingImage && <span>Preparing photo...</span>}
                       {formImage && (
                         <img 
                           src={formImage} 
@@ -1290,6 +1329,7 @@ export default function Admin({ onNavigateToStorefront }) {
 
                 <button 
                   type="submit" 
+                  disabled={preparingImage}
                   className="btn btn-primary"
                   style={{ width: '100%', padding: '14px', marginTop: '12px' }}
                 >

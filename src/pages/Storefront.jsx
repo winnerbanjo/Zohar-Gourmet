@@ -120,6 +120,7 @@ function Confetti({ active }) {
 
 export default function Storefront({ onNavigateToAdmin }) {
   const [products, setProducts] = useState([]);
+  const [syncStatus, setSyncStatus] = useState(database.getSyncStatus());
   const [activeCategory, setActiveCategory] = useState('all');
   const [cart, setCart] = useState([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
@@ -178,6 +179,7 @@ export default function Storefront({ onNavigateToAdmin }) {
 
   const loadData = () => {
     setProducts(database.getProducts());
+    setSyncStatus(database.getSyncStatus());
     setIsStoreOpen(database.isStoreOpen());
     setSettings(database.getSettings());
     setHoursDisplay(database.getHoursDisplay());
@@ -663,6 +665,7 @@ export default function Storefront({ onNavigateToAdmin }) {
               <div className="section-header">
                 <h2>Indulge in Our Menu</h2>
                 <p>Freshly prepared parfaits, natural probiotic yoghurts, and crisp golden waffles.</p>
+                {syncStatus === 'offline' && <p role="status" style={{ color: '#991b1b' }}>Live menu unavailable. Products shown here may be outdated.</p>}
               </div>
 
               {/* Category Tabs */}

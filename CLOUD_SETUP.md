@@ -1,80 +1,28 @@
-# Zohar Gourmet — Cloud Sync Setup
+# Zohar Gourmet cloud sync and rollout
 
-Changes made in the admin panel (stock, prices, products, settings) now appear
-on **every device** — phones, tablets, laptops — within seconds. This replaces
-the old per-device `localStorage` storage that made each phone show different
-data.
+The storefront and admin use the existing Vercel API and Neon PostgreSQL database. Keep the production `DATABASE_URL` connected to the current database; a new database would start with the seed catalog and hide existing products.
 
-## How it works
+## How the fix works
 
-```
-Phone A (Admin) ──┐
-Phone B (Store) ──┼──▶ Vercel Serverless API ──▶ Neon Postgres (single truth)
-Phone C (Store) ──┘         ▲    │
-        every 4s: poll /api/changes and refetch only what changed
-```
+- `/api/products` returns product details and image URLs. `/api/product-image` serves legacy photos stored in Postgres separately, so the catalog JSON fits in browser storage.
+- Successful cloud responses remain available in memory even if browser storage is full. Admin changes appear locally only after the API accepts them.
+- The client polls `/api/changes` every four seconds and retries failed refreshes. Revisions also detect deleted products and changed order status.
+- New uploaded photos are compressed before saving. Admin and storefront show when cloud sync is unavailable.
 
-- `src/utils/database.js` — cloud-backed data layer. localStorage is now only
-  an instant-render cache/offline fallback, never the source of truth.
-- `api/*.js` — Vercel serverless functions (Node, CommonJS) backed by Postgres.
-- Reads are open. Writes require the `X-Admin-Key: zohar123` header
-  (same value as the admin passcode). Customers may still create orders and
-  track them.
+## Production rollout
 
-## One-time setup (Vercel + Neon)
+1. Run `npm ci`, `npm test`, and `npm run build`.
+2. Deploy the GitHub main branch through the existing Vercel project. Do not change `DATABASE_URL` or reset the database.
+3. Check `/api/changes`, `/api/products`, and one `/api/product-image?id=...` response on the live site. The product JSON should be small and the image response should be an image.
+4. On the original uploader's phone, open the **same browser and same site address** used for old admin uploads. In **Admin → Inventory**, review the banner for products that exist only on that device, then choose **Publish these products to the shared store**. The app backs up those products in IndexedDB before replacing its old cache.
+5. Verify on a second device: add one small product, check that it appears, edit it, then delete it. Do not clear the original phone's browser data before recovery is complete.
 
-1. **Database (Neon):** Sign in at [neon.com](https://neon.com) with GitHub and
-   create a project (free tier is enough). Copy the **pooled connection
-   string** (looks like `postgresql://user:pass@ep-xxx-pooler.region.aws.neon.tech/neondb?sslmode=require`).
-2. **Vercel:** Import the repo at [vercel.com/new](https://vercel.com/new)
-   (or it may already be imported). Then go to
-   **Project → Settings → Environment Variables** and add:
-   - Name: `DATABASE_URL`
-   - Value: the Neon pooled connection string
-   - Environments: Production, Preview, Development
-3. **Deploy.** On the first request, the API creates its tables and seeds the
-   default catalog automatically (`CREATE TABLE IF NOT EXISTS` + seed-if-empty).
-4. **Migrate your current data (do this once from the admin phone):** after
-   deploying, open the site and run this in the browser console
-   (or ask me to add a button in admin settings):
-   ```js
-   window.__zoharMigrate = true;
-   (async () => {
-     const mod = await import('/src/utils/database.js');
-     await mod.database.migrateLocalToCloud();
-     alert('Uploaded! All devices now share this data.');
-   })();
-   ```
-   > Note: `migrateLocalToCloud` overwrites cloud rows with this device's local
-   > copy, so run it from the phone that has the correct/current data.
+The `www.houseofzohargourmet.com` and `zohar-gourmet.vercel.app` domains share the API database, but browser storage is separate for each address. Device-only products may exist under one address and not the other.
 
-### Local development
+## Local development
 
-With a real `DATABASE_URL` in `.env.local`, `npm run dev` hits Vercel-style
-`/api/*` routes... but plain Vite does not serve them. For a fully working dev
-setup either:
-- use `vercel dev` (pulls the project + env: `npx vercel link`, `npx vercel env pull`), or
-- point the client at a deployed Preview URL.
+Plain `npm run dev` serves only the Vite frontend; it does not serve `/api/*`. Use `vercel dev` with a development database for a full local setup. Keep development and preview data separate from production when possible.
 
-## What changed where
+## Longer-term maintenance
 
-| File | Change |
-| --- | --- |
-| `src/utils/database.js` | Rewritten: cloud-first with localStorage cache, 4s polling sync, subscribe API |
-| `src/utils/seed.json` | New shared seed data (used by client + API) |
-| `api/db.js`, `api/{products,toppings,reviews,orders,settings,changes,reset}.js` | New serverless endpoints |
-| `src/App.jsx` | Starts `database.startSync()` |
-| `src/pages/Storefront.jsx` | Subscribes to live updates; checkout is async; tracker reads cloud |
-| `src/pages/Admin.jsx` | All mutations async with error alerts; badge now says "Cloud Sync Active" |
-| `src/components/Customizer.jsx` | Subscribes to topping updates |
-| `eslint.config.js` | `api/` files lint as Node (CommonJS globals) |
-| `package.json` | Added `pg` dependency |
-
-## Known limits / next steps
-
-- Polling every 4s is fine at this scale; switch to Neon+Vercel WebSockets or
-  SSE later if you want instant push.
-- Receipt images are stored inline in the orders JSON — fine for now, but move
-  to object storage (Vercel Blob) if they grow.
-- `migrateLocalToCloud` should be run once, then removed from the UI surface to
-  avoid accidental overwrites.
+The current image endpoint fixes catalog size without moving existing data. For faster initial page loads and lower database traffic, migrate product images to object storage and store only their URLs in PostgreSQL. Admin authentication also needs server-side credentials; the current shared passcode is present in client code.
