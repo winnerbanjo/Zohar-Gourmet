@@ -17,8 +17,15 @@ module.exports = async (req, res) => {
     }
 
     if (req.method === 'GET') {
-      const { rows } = await db.query('SELECT data FROM products ORDER BY updated_at ASC');
-      return res.status(200).json(rows.map((r) => r.data));
+      const { rows } = await db.query('SELECT data, updated_at FROM products ORDER BY updated_at ASC');
+      // Keep large legacy data-URL photos out of the catalog JSON. Each image
+      // is served separately so the catalog fits in the browser cache.
+      return res.status(200).json(rows.map((r) => {
+        const product = r.data;
+        return typeof product.image === 'string' && product.image.startsWith('data:image/')
+          ? { ...product, image: `/api/product-image?id=${encodeURIComponent(product.id)}&v=${new Date(r.updated_at).getTime()}` }
+          : product;
+      }));
     }
 
     if (req.method === 'POST') {
@@ -34,10 +41,16 @@ module.exports = async (req, res) => {
     if (req.method === 'PUT') {
       const product = req.body && req.body.product;
       if (!id || !product) return res.status(400).json({ error: 'id and product required' });
+      const update = { ...product };
+      // An edit of a product returned by GET may contain its image endpoint
+      // URL. Preserve the stored image unless the admin uploaded a new one.
+      if (typeof update.image === 'string' && update.image.startsWith(`/api/product-image?id=${encodeURIComponent(id)}&`)) {
+        delete update.image;
+      }
       // Merge (||) so partial updates keep untouched fields like inStock
       await db.query('UPDATE products SET data = data || $2, updated_at = now() WHERE id = $1', [
         id,
-        JSON.stringify(product)
+        JSON.stringify(update)
       ]);
       return res.status(200).json({ ok: true });
     }

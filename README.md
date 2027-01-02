@@ -1,16 +1,19 @@
-# React + Vite
+# Zohar Gourmet
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React storefront and admin panel backed by Vercel API routes and a shared PostgreSQL database.
 
-Currently, two official plugins are available:
+## Run and verify
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```sh
+npm ci
+npm test
+npm run build
+```
 
-## React Compiler
+Plain `npm run dev` serves the frontend only. Use `vercel dev` with a development `DATABASE_URL` for local API routes. See [CLOUD_SETUP.md](CLOUD_SETUP.md) for deployment and data recovery steps.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Product sync
 
-## Expanding the ESLint configuration
+The cloud catalog is authoritative. Browser storage is an optional offline cache; successful responses also remain in memory when the cache is full. Product photos stored as data URLs are served through `/api/product-image`, keeping `/api/products` small. Admin uploads are resized before submission. A save changes the local display only after the server accepts it.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+The admin inventory page offers a recovery action for products from the same device that were never saved to the cloud. Review that list before publishing it. Use the same browser and website address that the original uploader used.
